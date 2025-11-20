@@ -19,11 +19,18 @@ class PreviewCrawler {
             delayBetweenRequests: config.delayBetweenRequests || 2000,
             concurrentRequests: config.concurrentRequests || 3,
             timeout: config.timeout || 15000,
+            keywordCacheTTL: config.keywordCacheTTL || 5 * 60 * 1000, // 关键词缓存5分钟
             ...config
         };
         
         // 初始化头像存储
         this.avatarStorage = new AvatarStorage();
+        
+        // ⭐ 关键词缓存（降权关键词）
+        this.keywordsCache = {
+            keywords: [],
+            lastUpdated: null
+        };
         
         // 统计
         this.stats = {
@@ -34,7 +41,8 @@ class PreviewCrawler {
             avatarSaved: 0,      // ⭐ 新增：成功保存的头像数
             weightUpdated: 0,
             movedToEntities: 0,  // ⭐ 移至 entities 的个人用户数
-            notFound: 0          // ⭐ 新增：不存在的用户名数
+            notFound: 0,         // ⭐ 新增：不存在的用户名数
+            keywordDemoted: 0    // ⭐ 新增：关键词降权数
         };
     }
 
@@ -179,29 +187,123 @@ class PreviewCrawler {
     }
 
     /**
+     * ⭐ 检测文本是否包含中文字符
+     * @param {string} text - 要检测的文本
+     * @returns {boolean} 是否包含中文
+     */
+    hasChinese(text) {
+        if (!text) return false;
+        return /[\u4e00-\u9fff]/.test(text);
+    }
+    
+    /**
+     * ⭐ 从数据库加载降权关键词（带缓存）
+     */
+    async loadDemoteKeywords() {
+        const now = Date.now();
+        
+        // 如果缓存未过期，直接返回
+        if (this.keywordsCache.lastUpdated && 
+            (now - this.keywordsCache.lastUpdated) < this.config.keywordCacheTTL) {
+            return this.keywordsCache.keywords;
+        }
+        
+        try {
+            const collection = this.db.collection('demoteKeywords');
+            const keywords = await collection.find({ 
+                status: 'active' 
+            }).toArray();
+            
+            this.keywordsCache.keywords = keywords.map(k => ({
+                keyword: k.keyword,
+                demotePercent: k.demotePercent,
+                _id: k._id
+            }));
+            this.keywordsCache.lastUpdated = now;
+            
+            return this.keywordsCache.keywords;
+        } catch (error) {
+            console.error('⚠️ 加载降权关键词失败:', error.message);
+            // 失败时返回缓存的旧数据
+            return this.keywordsCache.keywords;
+        }
+    }
+    
+    /**
+     * ⭐ 检查频道名称是否匹配降权关键词
+     * @param {string} channelName - 频道名称
+     * @returns {Object|null} 匹配的关键词信息，未匹配返回 null
+     */
+    async checkKeywordDemote(channelName) {
+        if (!channelName) return null;
+        
+        const keywords = await this.loadDemoteKeywords();
+        
+        // 检查是否包含任何关键词
+        for (const kw of keywords) {
+            if (channelName.includes(kw.keyword)) {
+                return {
+                    keyword: kw.keyword,
+                    demotePercent: kw.demotePercent,
+                    demoteFactor: 1 - (kw.demotePercent / 100) // 65% -> 0.35
+                };
+            }
+        }
+        
+        return null;
+    }
+
+    /**
      * ⭐ 计算权重
      * 规则：
      * 1. 基础权重 = 订阅人数
      * 2. 订阅增长加分（正常增长）
      * 3. 异常增长减分（可能是刷量）
+     * 4. 非中文降权（基础权重和增长加分 × 50%）
      */
-    calculateWeight(channel, newMembers) {
+    async calculateWeight(channel, newMembers) {
         const oldMembers = channel.stats?.members || 0;
         const memberHistory = channel.stats?.memberHistory || [];
         
-        // 基础权重 = 订阅人数
-        let weight = newMembers;
+        // ⭐ 降权检测（优先级：关键词 > 非中文）
+        let demoteFactor = 1.0;
+        let demoted = false;
+        let demoteReason = null;
+        
+        // 1. 检查关键词降权
+        const keywordMatch = await this.checkKeywordDemote(channel.name);
+        if (keywordMatch) {
+            demoteFactor = keywordMatch.demoteFactor;
+            demoted = true;
+            demoteReason = `关键词"${keywordMatch.keyword}"降权${keywordMatch.demotePercent}%`;
+            this.stats.keywordDemoted++;
+        }
+        // 2. 检查非中文降权（如果没有关键词匹配）
+        else {
+            const isNonChinese = !this.hasChinese(channel.name);
+            if (isNonChinese) {
+                demoteFactor = 0.1;  // 非中文频道降权90%，只保留10%（例如：10万订阅 → 1万权重）
+                demoted = true;
+                demoteReason = '非中文频道';
+            }
+        }
+        
+        // 基础权重 = 订阅人数 × 降权系数
+        let baseWeight = newMembers * demoteFactor;
+        let weight = baseWeight;
         
         // 如果是首次记录，直接返回基础权重
         if (oldMembers === 0 || memberHistory.length === 0) {
             return {
-                weight,
-                baseWeight: newMembers,
+                weight: Math.round(weight),
+                baseWeight: Math.round(baseWeight),
                 growthBonus: 0,
                 abnormalPenalty: 0,
-                change: 0,              // ⭐ 修复：首次记录，变化为 0
-                changePercent: 0,       // ⭐ 修复：首次记录，变化率为 0
-                reason: '首次记录'
+                change: 0,
+                changePercent: 0,
+                reason: demoted ? `首次记录（${demoteReason}）` : '首次记录',
+                demoted,
+                demoteReason
             };
         }
         
@@ -230,8 +332,8 @@ class PreviewCrawler {
         
         // 增长加分
         if (change > 0) {
-            // 正常增长：加分
-            growthBonus = Math.min(change * 0.1, newMembers * 0.1); // 最多加10%
+            // 正常增长：加分（⭐ 应用降权系数）
+            growthBonus = Math.min(change * 0.1, newMembers * 0.1) * demoteFactor; // 最多加10%，应用降权系数
             
             // 异常增长检测
             const isAbnormal = this.detectAbnormalGrowth(change, changePercent, avgDailyGrowth, avgGrowthPercent);
@@ -239,14 +341,16 @@ class PreviewCrawler {
             if (isAbnormal.isAbnormal) {
                 // 异常增长：减少权重
                 abnormalPenalty = change * 0.5; // 扣除50%的增长
-                reason = `异常增长: ${isAbnormal.reason}`;
+                reason = demoted 
+                    ? `异常增长: ${isAbnormal.reason}（${demoteReason}）`
+                    : `异常增长: ${isAbnormal.reason}`;
             } else {
-                reason = '正常增长';
+                reason = demoted ? `正常增长（${demoteReason}）` : '正常增长';
             }
         } else if (change < 0) {
             // 订阅减少：小幅减分
             abnormalPenalty = Math.abs(change) * 0.2; // 减少20%
-            reason = '订阅下降';
+            reason = demoted ? `订阅下降（${demoteReason}）` : '订阅下降';
         }
         
         // 最终权重
@@ -256,12 +360,14 @@ class PreviewCrawler {
         
         return {
             weight: Math.round(weight),
-            baseWeight: newMembers,
+            baseWeight: Math.round(baseWeight),
             growthBonus: Math.round(growthBonus),
             abnormalPenalty: Math.round(abnormalPenalty),
             change,
             changePercent: parseFloat(changePercent.toFixed(2)),
-            reason
+            reason,
+            demoted,
+            demoteReason
         };
     }
 
@@ -419,7 +525,7 @@ class PreviewCrawler {
         const change = newMembers - oldMembers;
 
         // ⭐ 计算权重
-        const weightCalc = this.calculateWeight(existingChannel, newMembers);
+        const weightCalc = await this.calculateWeight(existingChannel, newMembers);
 
         // ⭐ 新增：计算增长趋势（基于历史记录）
         const growthStats = this.calculateGrowthStats(existingChannel, newMembers);
@@ -694,6 +800,19 @@ class PreviewCrawler {
      * 启动爬虫
      */
     async start() {
+        // ⭐ 修复：每次运行时重置统计（持续运行模式下避免累积）
+        this.stats = {
+            processed: 0,
+            success: 0,
+            failed: 0,
+            withAvatar: 0,
+            avatarSaved: 0,
+            weightUpdated: 0,
+            movedToEntities: 0,
+            notFound: 0,
+            keywordDemoted: 0
+        };
+        
         console.log('\n🚀 预览页面爬虫启动');
         console.log('='.repeat(70));
         console.log(`配置:`);
@@ -739,30 +858,38 @@ class PreviewCrawler {
         const duration = ((Date.now() - startTime) / 1000).toFixed(1);
 
         // 统计
-        console.log('\n\n📊 爬取完成！');
+        console.log('\n\n📊 本次爬取完成！');
         console.log('='.repeat(70));
+        console.log(`📊 本次处理: ${results.length} 个频道`);
         console.log(`✅ 成功: ${this.stats.success}`);
         console.log(`❌ 失败: ${this.stats.failed}`);
-        console.log(`🖼️  有头像: ${this.stats.withAvatar} / ${this.stats.success}`);
-        console.log(`💾 头像已保存: ${this.stats.avatarSaved}`);
-        console.log(`⚖️  权重更新: ${this.stats.weightUpdated}`);
-        console.log(`👤 个人用户（已删除）: ${this.stats.movedToEntities || 0}`);  // ⭐ 修改：已删除
-        console.log(`🚫 不存在用户名（已删除）: ${this.stats.notFound || 0}`);
+        
+        if (this.stats.success > 0) {
+            console.log(`🖼️  有头像: ${this.stats.withAvatar} / ${this.stats.success}`);
+            console.log(`💾 头像已保存: ${this.stats.avatarSaved}`);
+            console.log(`⚖️  权重更新: ${this.stats.weightUpdated}`);
+        }
+        
+        if (this.stats.movedToEntities > 0) {
+            console.log(`👤 个人用户（已删除）: ${this.stats.movedToEntities}`);
+        }
+        
+        if (this.stats.notFound > 0) {
+            console.log(`🚫 不存在用户名（已删除）: ${this.stats.notFound}`);
+        }
+        
         console.log(`⏱️  耗时: ${duration} 秒`);
-        console.log(`📊 总计: ${this.stats.processed = results.length}`);
         console.log('='.repeat(70));
 
-        // 显示失败的频道
-        if (this.stats.failed > 0) {
-            console.log('\n❌ 失败的频道：');
-            results
-                .filter(r => !r.success)
-                .slice(0, 10)
-                .forEach(r => {
-                    console.log(`   - @${r.username}: ${r.error}`);
-                });
-            if (this.stats.failed > 10) {
-                console.log(`   ... 还有 ${this.stats.failed - 10} 个`);
+        // ⭐ 优化：只显示本次失败的频道（不再累积）
+        const failedChannels = results.filter(r => !r.success && !r.notFound && !r.isPersonalUser);
+        if (failedChannels.length > 0) {
+            console.log('\n❌ 本次失败的频道：');
+            failedChannels.slice(0, 10).forEach(r => {
+                console.log(`   - @${r.username}: ${r.error}`);
+            });
+            if (failedChannels.length > 10) {
+                console.log(`   ... 还有 ${failedChannels.length - 10} 个`);
             }
         }
 
@@ -782,4 +909,3 @@ class PreviewCrawler {
 }
 
 module.exports = PreviewCrawler;
-
