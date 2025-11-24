@@ -282,7 +282,7 @@ class PreviewCrawler {
         else {
             const isNonChinese = !this.hasChinese(channel.name);
             if (isNonChinese) {
-                demoteFactor = 0.1;  // 非中文频道降权90%，只保留10%（例如：10万订阅 → 1万权重）
+                demoteFactor = 0.5;  // 非中文频道降权50%
                 demoted = true;
                 demoteReason = '非中文频道';
             }
